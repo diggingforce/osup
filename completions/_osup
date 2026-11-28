@@ -1,0 +1,11 @@
+#compdef osup
+
+_arguments -s \
+  '(-y --yes --non-interactive)'{-y,--yes,--non-interactive}'[Answer yes and skip interactive prompts]' \
+  '(-d --dry-run)'{-d,--dry-run}'[Check for updates without installing anything]' \
+  '--hold[Wait for Enter before exiting]' \
+  '--no-zypper[Skip system package update]' \
+  '--no-gearlever[Skip Gear Lever AppImage updates]' \
+  '--no-flatpak[Skip Flatpak updates]' \
+  '(-h --help)'{-h,--help}'[Show help]' \
+  '(-v --version)'{-v,--version}'[Show version]'

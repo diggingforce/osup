@@ -1,0 +1,8 @@
+complete -c osup -s y -l yes -l non-interactive -d "Answer yes and skip interactive prompts"
+complete -c osup -s d -l dry-run -d "Check for updates without installing anything"
+complete -c osup -l hold -d "Wait for Enter before exiting"
+complete -c osup -l no-zypper -d "Skip system package update"
+complete -c osup -l no-gearlever -d "Skip Gear Lever AppImage updates"
+complete -c osup -l no-flatpak -d "Skip Flatpak updates"
+complete -c osup -s h -l help -d "Show help"
+complete -c osup -s v -l version -d "Show version"

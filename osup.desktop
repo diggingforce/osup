@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=osup
+GenericName=openSUSE Updater
+Comment=A simple openSUSE Updater.
+Icon=system-software-update
+Type=Application
+Terminal=true
+Exec=osup --hold
+Categories=Settings;PackageManager;
+Keywords=update;upgrade;zypper;gearlever;appimage;flatpak;opensuse;tumbleweed;leap;slowroll;
