@@ -219,7 +219,7 @@ detect_gearlever() {
 
 detect_flatpak() {
   command -v flatpak >/dev/null 2>&1 || return 1
-  [[ -n "$(flatpak list --columns=application 2>/dev/null)" ]]
+  [[ -n "$(flatpak list --all --columns=application 2>/dev/null)" ]]
 }
 
 detect_steps() {
@@ -398,37 +398,68 @@ update_gearlever() {
 }
 
 update_flatpak() {
-  local rc=0
+  local installations installation scope rc
+  local failed=0
+  local -a fp_args=("-y")
 
-  if [[ "$DRY_RUN" == true ]]; then
-    log_info "Checking for Flatpak updates..."
-    flatpak remote-ls --updates || rc=$?
-    if [[ "$rc" -eq 0 ]]; then
-      SUMMARY_ITEMS+=("Flatpak|dry-run")
-      return 0
-    fi
-    SUMMARY_ITEMS+=("Flatpak|failed (exit ${rc})")
-    log_error "Flatpak exited with code ${rc}."
+  if ! installations=$(flatpak list --all --columns=installation | LC_ALL=C sort -u); then
+    SUMMARY_ITEMS+=("Flatpak|failed (could not list installations)")
+    log_error "Could not list Flatpak installations."
     return 1
   fi
+  if [[ -z "$installations" ]]; then
+    SUMMARY_ITEMS+=("Flatpak|skipped (no installed refs)")
+    return 0
+  fi
 
-  log_info "Updating Flatpaks..."
-  local -a fp_args=("-y")
   if [[ "$ASSUME_YES" == true ]]; then
     fp_args+=("--noninteractive")
   fi
 
-  flatpak update "${fp_args[@]}" || rc=$?
-  if [[ "$rc" -eq 0 ]]; then
-    SUMMARY_ITEMS+=("Flatpak|ok")
+  while IFS= read -r installation; do
+    case "$installation" in
+      user) scope="--user" ;;
+      system) scope="--system" ;;
+      'system ('*')')
+        scope=${installation#'system ('}
+        scope="--installation=${scope%')'}"
+        ;;
+      *)
+        SUMMARY_ITEMS+=("Flatpak (${installation})|failed (unknown installation)")
+        failed=1
+        continue
+        ;;
+    esac
+
+    rc=0
+    if [[ "$DRY_RUN" == true ]]; then
+      log_info "Checking Flatpak (${installation})..."
+      flatpak remote-ls "$scope" --updates || rc=$?
+    else
+      log_info "Updating Flatpak (${installation})..."
+      if [[ "$scope" == --user ]]; then
+        flatpak update "$scope" "${fp_args[@]}" || rc=$?
+      else
+        run_root flatpak update "$scope" "${fp_args[@]}" || rc=$?
+      fi
+    fi
+
+    if [[ "$rc" -ne 0 ]]; then
+      SUMMARY_ITEMS+=("Flatpak (${installation})|failed (exit ${rc})")
+      log_error "Flatpak (${installation}) exited with code ${rc}."
+      failed=1
+    elif [[ "$DRY_RUN" == true ]]; then
+      SUMMARY_ITEMS+=("Flatpak (${installation})|dry-run")
+    else
+      SUMMARY_ITEMS+=("Flatpak (${installation})|ok")
+    fi
+  done <<< "$installations"
+
+  if [[ "$failed" -eq 0 && "$DRY_RUN" == false ]]; then
     UPDATED_TARGETS+=("Flatpaks")
     log_success "Flatpaks are up to date."
-    return 0
   fi
-
-  SUMMARY_ITEMS+=("Flatpak|failed (exit ${rc})")
-  log_error "Flatpak exited with code ${rc}."
-  return 1
+  return "$failed"
 }
 
 format_duration() {
