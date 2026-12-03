@@ -6,6 +6,7 @@ _arguments -s \
   '--hold[Wait for Enter before exiting]' \
   '--no-zypper[Skip system package update]' \
   '--no-gearlever[Skip Gear Lever AppImage updates]' \
+  '--no-appimage-installer[Skip AppImage Installer updates]' \
   '--no-flatpak[Skip Flatpak updates]' \
   '(-h --help)'{-h,--help}'[Show help]' \
   '(-v --version)'{-v,--version}'[Show version]'

@@ -1,6 +1,6 @@
 # osup
 
-Simple openSUSE updater (updates gearlever appimages and flatpaks aswell)
+Update openSUSE packages, Flatpaks, and AppImages managed by Gear Lever or Hezkore's AppImage Installer.
 
 ## Install
 
@@ -24,6 +24,7 @@ osup -y
 osup --dry-run
 osup --no-zypper
 osup --no-gearlever
+osup --no-appimage-installer
 osup --no-flatpak
 ```
 

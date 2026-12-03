@@ -34,6 +34,7 @@ HOLD_ON_EXIT=false
 SKIP_ZYPPER=false
 SKIP_GEARLEVER=false
 SKIP_FLATPAK=false
+SKIP_APPIMAGE_INSTALLER=false
 
 REBOOT_SUGGESTED=false
 LOCK_ACQUIRED=false
@@ -74,7 +75,7 @@ log_error() {
 show_help() {
   cat <<EOF
 ${SCRIPT_NAME} v${SCRIPT_VERSION}
-Update openSUSE packages, Gear Lever AppImages, and Flatpaks.
+Update openSUSE packages, AppImages, and Flatpaks.
 
 Usage:
   ${SCRIPT_NAME} [OPTIONS]
@@ -85,6 +86,7 @@ Options:
       --hold                    Wait for Enter before exiting
       --no-zypper               Skip system package update
       --no-gearlever            Skip Gear Lever AppImage updates
+      --no-appimage-installer   Skip AppImage Installer updates
       --no-flatpak              Skip Flatpak updates
   -h, --help                    Show this help
   -v, --version                 Show version
@@ -280,6 +282,14 @@ detect_steps() {
     add_step gearlever "AppImages (Gear Lever)" "" "Skipped (Gear Lever unavailable)"
   fi
 
+  if [[ "$SKIP_APPIMAGE_INSTALLER" == true ]]; then
+    add_step appimage-installer "AppImages (AppImage Installer)" "" "Skipped (disabled)"
+  elif command -v appimage-installer >/dev/null 2>&1; then
+    add_step appimage-installer "AppImages (AppImage Installer)"
+  else
+    add_step appimage-installer "AppImages (AppImage Installer)" "" "Skipped (AppImage Installer unavailable)"
+  fi
+
   detect_flatpak_steps
 }
 
@@ -316,6 +326,8 @@ show_plan() {
         { [[ "${STEP_KINDS[i]}" == zypper ]] ||
           [[ "${STEP_KINDS[i]}" == flatpak && "${STEP_SCOPES[i]}" != --user && "$DRY_RUN" == false ]]; }; then
         detail="May require authentication"
+      elif [[ "${STEP_KINDS[i]}" == appimage-installer ]]; then
+        detail="Uses the installer's one-hour check interval"
       fi
     fi
     if [[ -n "$detail" ]]; then
@@ -474,6 +486,137 @@ update_gearlever() {
   fi
 }
 
+show_appimage_installer_output() {
+  local line app="AppImage" signature="" result=0
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    case "$line" in
+      'bgupdate: found '*)
+        log_info "Checking ${line#bgupdate: found }..."
+        ;;
+      'bgupdate: checking '*)
+        app=${line#bgupdate: checking }
+        signature=""
+        ;;
+      'bgupdate: installer update=true')
+        log_info "An update is available for AppImage Installer itself."
+        ;;
+      'bgupdate: installer update=false'|'bgupdate: starting check'|\
+      'bgupdate: starting per-app scan'|'bgupdate: no updates found, releasing')
+        ;;
+      'bgupdate: '*" update=false")
+        log_info "${app}: Up to date"
+        ;;
+      'bgupdate: '*" update=true")
+        if [[ "$DRY_RUN" == true ]]; then
+          log_info "${app}: Update available"
+        else
+          log_info "${app}: Updating..."
+        fi
+        ;;
+      'update: re-extracted and installed '*|'update: replaced AppImage at '*)
+        log_success "${app}: Updated"
+        ;;
+      'bgupdate: checked '*"s ago, interval is "*)
+        log_info "AppImage Installer already checked within the last hour."
+        result=12
+        ;;
+      'bgupdate: already running '*)
+        log_info "AppImage Installer is already checking for updates."
+        result=13
+        ;;
+      'bgupdate: check failed for '*|'bgupdate: auto-update failed for '*)
+        line=${line#bgupdate: }
+        line=${line#auto-}
+        log_error "${line^}"
+        result=11
+        ;;
+      'bgupdate: installer check failed: '*|'bgupdate: could not '*)
+        log_warn "${line#bgupdate: }"
+        if [[ "$result" == 0 ]]; then result=10; fi
+        ;;
+      'gpg: '*"Can't check signature"*|'Signature status: Unverifiable')
+        if [[ "$signature" != unverifiable ]]; then
+          if [[ "$line" == *"No public key" ]]; then
+            log_warn "${app}: Signature could not be verified (missing public key)."
+          else
+            log_warn "${app}: Signature could not be verified."
+          fi
+          signature=unverifiable
+          if [[ "$result" == 0 ]]; then result=10; fi
+        fi
+        ;;
+      'gpg: '*"BAD signature"*|'Signature status: Invalid')
+        if [[ "$signature" != invalid ]]; then
+          log_warn "${app}: Invalid signature."
+          signature=invalid
+          if [[ "$result" == 0 ]]; then result=10; fi
+        fi
+        ;;
+      'bgupdate: notifications sent,'*)
+        log_info "AppImage Installer is waiting for a response to its notification."
+        ;;
+      'ghcommon: '*|'ghrelease: '*|'ghzsync: '*|'zsync: '*|'download: '*)
+        case "$line" in
+          *failed*|*error*|*Error*) printf '  %s\n' "$line" ;;
+        esac
+        ;;
+      'Loaded: '*|'installer update: current='*|'signature: gpg exit='*|'[GNUPG:] '*|\
+      'gpg: Signature made '*|'gpg: '*"using "*|'gpg: Good signature '*|\
+      'File size: '*|'Modified: '*|'CRC32: '*|'AppImage type: '*|'Architecture: '*|\
+      'Update info: '*|'Signature status: '*|'MIME type: '*|'Default icon: '*|\
+      'Mount output: '*|'Mount point: '*|'Found .desktop file: '*|'Loading icon from: '*|\
+      'AppImage unmounted'|'Extracting AppImage to: '*|'Running --appimage-extract '*|\
+      'Extracted root: '*|'Icon installed: '*|'Icon cache update started: '*|\
+      'Desktop file written: '*|'Manifest written: '*|'Replacing existing installation: '*|\
+      'Installed to: '*|'Desktop symlink created: '*|'Desktop database update started: '*|\
+      'AppImage moved to metadata dir: '*|'Installation complete'|'  App directory : '*|\
+      '  Desktop file  : '*|'  Desktop link  : '*|'')
+        ;;
+      *)
+        printf '  %s\n' "$line"
+        ;;
+    esac
+  done
+
+  return "$result"
+}
+
+update_appimage_installer() {
+  local i=$1 auto_update=true
+  local -a command=(appimage-installer) status=(0 0)
+
+  if command -v stdbuf >/dev/null 2>&1; then
+    command=(stdbuf -oL -eL "${command[@]}")
+  fi
+  if [[ "$DRY_RUN" == true ]]; then
+    auto_update=false
+  fi
+
+  "${command[@]}" --background-update --check-interval 1 --auto-update "$auto_update" 2>&1 |
+    show_appimage_installer_output || status=("${PIPESTATUS[@]}")
+  if [[ "${status[0]}" -ne 0 ]]; then
+    STEP_RESULTS[i]="Failed (exit ${status[0]})"
+    log_error "AppImage Installer exited with code ${status[0]}."
+    return
+  fi
+
+  case "${status[1]}" in
+    0)
+      if [[ "$DRY_RUN" == true ]]; then
+        STEP_RESULTS[i]="Checked"
+      else
+        STEP_RESULTS[i]="Completed"
+      fi
+      ;;
+    10) STEP_RESULTS[i]="Warning (see installer output)" ;;
+    11) STEP_RESULTS[i]="Failed (see installer output)" ;;
+    12) STEP_RESULTS[i]="Skipped (checked within the last hour)" ;;
+    13) STEP_RESULTS[i]="Skipped (check already running)" ;;
+    *) STEP_RESULTS[i]="Failed (could not read installer output)" ;;
+  esac
+}
+
 update_flatpak() {
   local i=$1 scope=${STEP_SCOPES[$1]}
   local -a fp_args=()
@@ -600,6 +743,10 @@ parse_args() {
       SKIP_GEARLEVER=true
       shift
       ;;
+    --no-appimage-installer)
+      SKIP_APPIMAGE_INSTALLER=true
+      shift
+      ;;
     --no-flatpak)
       SKIP_FLATPAK=true
       shift
@@ -676,6 +823,7 @@ main() {
         fi
         ;;
       gearlever) update_gearlever "$i" ;;
+      appimage-installer) update_appimage_installer "$i" ;;
       flatpak) update_flatpak "$i" ;;
     esac
     case "${STEP_RESULTS[i]}" in
