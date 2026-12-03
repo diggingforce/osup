@@ -617,9 +617,51 @@ update_appimage_installer() {
   esac
 }
 
+show_flatpak_progress() {
+  local line rc partial=false progress=false
+
+  while true; do
+    rc=0
+    IFS= read -r -t 0.1 line || rc=$?
+    line=${line%$'\r'}
+
+    if [[ -z "$line" && "$rc" -ne 0 ]]; then
+      if [[ "$rc" -eq 1 ]]; then break; fi
+      continue
+    fi
+    if [[ "$rc" -eq 0 && "$partial" == false && "$line" =~ ^(Updating|Installing|Uninstalling)([[:space:]]|…) ]]; then
+      printf '\r\033[2K%s' "$line"
+      progress=true
+      continue
+    fi
+
+    if [[ "$progress" == true ]]; then
+      printf '\r\n'
+      progress=false
+    fi
+    printf '%s' "$line"
+    if [[ "$rc" -eq 0 ]]; then
+      printf '\r\n'
+      partial=false
+    else
+      partial=true
+    fi
+  done
+
+  if [[ "$progress" == true ]]; then
+    printf '\r\n'
+  fi
+}
+
+run_flatpak_with_progress() {
+  local command_line
+  printf -v command_line '%q ' "$@"
+  SHELL="$BASH" script -qefc "exec ${command_line}" /dev/null | show_flatpak_progress
+}
+
 update_flatpak() {
   local i=$1 scope=${STEP_SCOPES[$1]}
-  local -a fp_args=()
+  local -a runner=() fp_args=()
 
   if [[ "$DRY_RUN" == true ]]; then
     run_step_command "$i" flatpak remote-ls "$scope" --updates
@@ -632,13 +674,22 @@ update_flatpak() {
     fp_args+=("-y")
   fi
 
-  if [[ "$scope" == "--user" ]]; then
-    run_step_command "$i" flatpak update "$scope" "${fp_args[@]}"
-  elif ensure_root_session; then
-    run_step_command "$i" run_root flatpak update "$scope" "${fp_args[@]}"
-  else
-    STEP_RESULTS[i]="Failed (authentication)"
+  if [[ "$scope" != "--user" ]]; then
+    if ! ensure_root_session; then
+      STEP_RESULTS[i]="Failed (authentication)"
+      return
+    fi
+    if [[ "$EUID" -ne 0 ]]; then
+      if command -v sudo >/dev/null 2>&1; then runner=(sudo); else runner=(doas); fi
+    fi
   fi
+
+  local -a flatpak_env=(FLATPAK_FANCY_OUTPUT=0)
+  if [[ -t 0 && -t 1 && -n "${TERM:-}" && "$TERM" != dumb ]] && command -v script >/dev/null 2>&1; then
+    runner=(run_flatpak_with_progress "${runner[@]}")
+    flatpak_env+=(LC_ALL=C.UTF-8)
+  fi
+  run_step_command "$i" "${runner[@]}" env "${flatpak_env[@]}" flatpak update "$scope" "${fp_args[@]}"
 }
 
 format_duration() {
