@@ -629,39 +629,55 @@ update_appimage_installer() {
 }
 
 show_flatpak_progress() {
-  local line rc partial=false progress=false
+  local char buffer="" record_type=prefix after_cr=false progress_visible=false
 
-  while true; do
-    rc=0
-    IFS= read -r -t 0.1 line || rc=$?
-    line=${line%$'\r'}
+  while IFS= read -r -N 1 char; do
+    if [[ "$after_cr" == true ]]; then
+      after_cr=false
+      if [[ "$char" == $'\n' ]]; then continue; fi
+    fi
 
-    if [[ -z "$line" && "$rc" -ne 0 ]]; then
-      if [[ "$rc" -eq 1 ]]; then break; fi
+    if [[ "$char" == $'\r' || "$char" == $'\n' ]]; then
+      if [[ "$char" == $'\r' ]]; then after_cr=true; fi
+      if [[ "$record_type" == progress ]]; then
+        printf '\r\033[2K%s' "$buffer"
+        progress_visible=true
+      else
+        if [[ "$progress_visible" == true ]]; then printf '\r\n'; fi
+        printf '%s\r\n' "$buffer"
+        progress_visible=false
+      fi
+      buffer=""
+      record_type=prefix
       continue
     fi
-    if [[ "$rc" -eq 0 && "$partial" == false && "$line" =~ ^(Updating|Installing|Uninstalling)([[:space:]]|…) ]]; then
-      printf '\r\033[2K%s' "$line"
-      progress=true
-      continue
-    fi
 
-    if [[ "$progress" == true ]]; then
-      printf '\r\n'
-      progress=false
-    fi
-    printf '%s' "$line"
-    if [[ "$rc" -eq 0 ]]; then
-      printf '\r\n'
-      partial=false
-    else
-      partial=true
-    fi
+    case "$record_type" in
+      progress) buffer+="$char" ;;
+      text) printf '%s' "$char" ;;
+      prefix)
+        buffer+="$char"
+        if [[ "$buffer" =~ ^(Updating|Installing|Uninstalling)([[:space:]]|…) ]]; then
+          record_type=progress
+        elif [[ "Updating…" != "$buffer"* && "Installing…" != "$buffer"* && "Uninstalling…" != "$buffer"* ]]; then
+          if [[ "$progress_visible" == true ]]; then printf '\r\n'; fi
+          printf '%s' "$buffer"
+          progress_visible=false
+          buffer=""
+          record_type=text
+        fi
+        ;;
+    esac
   done
 
-  if [[ "$progress" == true ]]; then
-    printf '\r\n'
-  fi
+  case "$record_type" in
+    progress) printf '\r\033[2K%s\r\n' "$buffer" ;;
+    text) printf '\r\n' ;;
+    prefix)
+      if [[ "$progress_visible" == true ]]; then printf '\r\n'; fi
+      printf '%s' "$buffer"
+      ;;
+  esac
 }
 
 run_flatpak_with_progress() {
