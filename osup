@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 
 readonly SCRIPT_NAME="osup"
-readonly SCRIPT_VERSION="2.0.0"
+readonly SCRIPT_VERSION="2.1.0"
 readonly LOCK_FD=200
 readonly LOCK_FILE="${XDG_RUNTIME_DIR:-/tmp}/osup-${EUID}.lock"
 
@@ -34,18 +34,19 @@ HOLD_ON_EXIT=false
 SKIP_ZYPPER=false
 SKIP_GEARLEVER=false
 SKIP_FLATPAK=false
+SKIP_APPIMAGE_INSTALLER=false
 
 REBOOT_SUGGESTED=false
-OVERALL_OK=true
 LOCK_ACQUIRED=false
 SUDO_PID=""
 ZYPPER_SUBCMD="dup"
 GEARLEVER_MODE=""
 START_TIME=$(date +%s)
 
-declare -a STEPS=()
-declare -a SUMMARY_ITEMS=()
-declare -a UPDATED_TARGETS=()
+declare -a STEP_KINDS=()
+declare -a STEP_LABELS=()
+declare -a STEP_SCOPES=()
+declare -a STEP_RESULTS=()
 
 log_title() {
   printf "\n%b==>%b %b%s%b\n" "$BOLD$CYAN" "$RESET" "$BOLD" "$1" "$RESET"
@@ -74,34 +75,45 @@ log_error() {
 show_help() {
   cat <<EOF
 ${SCRIPT_NAME} v${SCRIPT_VERSION}
-Update openSUSE packages, Gear Lever AppImages, and Flatpaks.
+Update openSUSE packages, AppImages, and Flatpaks.
 
 Usage:
   ${SCRIPT_NAME} [OPTIONS]
 
 Options:
-  -y, --yes, --non-interactive  Answer yes and skip interactive prompts
+  -y, --yes, --non-interactive  Select all enabled steps and auto-confirm updates
   -d, --dry-run                 Check for updates without installing anything
       --hold                    Wait for Enter before exiting
       --no-zypper               Skip system package update
       --no-gearlever            Skip Gear Lever AppImage updates
+      --no-appimage-installer   Skip AppImage Installer updates
       --no-flatpak              Skip Flatpak updates
   -h, --help                    Show this help
   -v, --version                 Show version
 
-Runs zypper (dup on Tumbleweed/Slowroll, up on Leap), then Gear Lever
-and Flatpak if they are installed.
+In a terminal, choose which steps to run before updates start.
+System steps may still ask for authentication.
 EOF
+}
+
+stop_sudo_keepalive() {
+  if [[ -n "$SUDO_PID" ]] && kill -0 "$SUDO_PID" 2>/dev/null; then
+    kill "$SUDO_PID" 2>/dev/null || true
+    wait "$SUDO_PID" 2>/dev/null || true
+  fi
+  SUDO_PID=""
 }
 
 cleanup() {
   local rc=${1:-$?}
   trap - EXIT INT TERM
 
-  if [[ -n "$SUDO_PID" ]] && kill -0 "$SUDO_PID" 2>/dev/null; then
-    kill "$SUDO_PID" 2>/dev/null || true
-    wait "$SUDO_PID" 2>/dev/null || true
+  if [[ "$rc" -eq 130 ]]; then
+    printf '\n' >&2
+    log_error "Interrupted."
   fi
+
+  stop_sudo_keepalive
 
   if [[ "$LOCK_ACQUIRED" == true ]]; then
     flock -u "$LOCK_FD" 2>/dev/null || true
@@ -134,6 +146,13 @@ acquire_lock() {
 ensure_root_session() {
   [[ "$EUID" -eq 0 ]] && return 0
 
+  if [[ -n "$SUDO_PID" ]]; then
+    if kill -0 "$SUDO_PID" 2>/dev/null && sudo -n -v >/dev/null 2>&1; then
+      return 0
+    fi
+    stop_sudo_keepalive
+  fi
+
   if command -v sudo >/dev/null 2>&1; then
     log_info "Authenticating with sudo..."
     if ! sudo -v; then
@@ -146,7 +165,7 @@ ensure_root_session() {
       exec 200>&-
       trap 'kill "${sleep_pid:-}" 2>/dev/null || true; exit 0' TERM INT
       while kill -0 "$$" 2>/dev/null; do
-        sudo -n true 2>/dev/null || exit 0
+        sudo -n -v 2>/dev/null || exit 0
         sleep 50 &
         sleep_pid=$!
         wait "$sleep_pid" || exit 0
@@ -217,118 +236,170 @@ detect_gearlever() {
   return 1
 }
 
-detect_flatpak() {
-  command -v flatpak >/dev/null 2>&1 || return 1
-  [[ -n "$(flatpak list --columns=application 2>/dev/null)" ]]
+add_step() {
+  STEP_KINDS+=("$1")
+  STEP_LABELS+=("$2")
+  STEP_SCOPES+=("${3:-}")
+  STEP_RESULTS+=("${4:-Pending}")
+}
+
+detect_flatpak_steps() {
+  local installations installation scope rc
+
+  if [[ "$SKIP_FLATPAK" == true ]]; then
+    add_step flatpak "Flatpak" "" "Skipped (disabled)"
+  elif ! command -v flatpak >/dev/null 2>&1; then
+    add_step flatpak "Flatpak" "" "Skipped (Flatpak unavailable)"
+  elif installations=$(flatpak list --all --columns=installation | LC_ALL=C sort -u); then
+    if [[ -z "$installations" ]]; then
+      add_step flatpak "Flatpak" "" "Skipped (no installed apps or runtimes)"
+      return
+    fi
+
+    while IFS= read -r installation; do
+      case "$installation" in
+        user) scope="--user" ;;
+        system) scope="--system" ;;
+        'system ('*')')
+          scope=${installation#'system ('}
+          scope="--installation=${scope%')'}"
+          ;;
+        *)
+          add_step flatpak "Flatpak (${installation})" "" "Failed (unknown installation)"
+          continue
+          ;;
+      esac
+      add_step flatpak "Flatpak (${installation})" "$scope"
+    done <<< "$installations"
+  else
+    rc=$?
+    add_step flatpak "Flatpak" "" "Failed (could not list installations, exit ${rc})"
+  fi
 }
 
 detect_steps() {
   if [[ "$SKIP_ZYPPER" == true ]]; then
-    SUMMARY_ITEMS+=("System (zypper)|skipped")
+    add_step zypper "System packages" "" "Skipped (disabled)"
   elif ! command -v zypper >/dev/null 2>&1; then
-    log_warn "zypper not found; skipping system update."
+    add_step zypper "System packages" "" "Skipped (Zypper unavailable)"
   elif is_transactional_system; then
-    log_warn "Transactional root detected; use 'sudo transactional-update dup' for system updates."
-    SUMMARY_ITEMS+=("System (zypper)|skipped (transactional)")
+    log_warn "Transactional root detected. Use 'sudo transactional-update dup' for system updates."
+    add_step zypper "System packages" "" "Skipped (transactional system)"
   else
     ZYPPER_SUBCMD=$(get_zypper_subcommand)
-    STEPS+=("zypper")
+    add_step zypper "System packages (zypper ${ZYPPER_SUBCMD})"
   fi
 
   if [[ "$SKIP_GEARLEVER" == true ]]; then
-    SUMMARY_ITEMS+=("AppImages|skipped")
+    add_step gearlever "AppImages (Gear Lever)" "" "Skipped (disabled)"
   elif detect_gearlever; then
-    STEPS+=("gearlever")
+    add_step gearlever "AppImages (Gear Lever)"
+  else
+    add_step gearlever "AppImages (Gear Lever)" "" "Skipped (Gear Lever unavailable)"
   fi
 
-  if [[ "$SKIP_FLATPAK" == true ]]; then
-    SUMMARY_ITEMS+=("Flatpak|skipped")
-  elif detect_flatpak; then
-    STEPS+=("flatpak")
+  if [[ "$SKIP_APPIMAGE_INSTALLER" == true ]]; then
+    add_step appimage-installer "AppImages (AppImage Installer)" "" "Skipped (disabled)"
+  elif command -v appimage-installer >/dev/null 2>&1; then
+    add_step appimage-installer "AppImages (AppImage Installer)"
+  else
+    add_step appimage-installer "AppImages (AppImage Installer)" "" "Skipped (AppImage Installer unavailable)"
   fi
+
+  detect_flatpak_steps
 }
 
-step_label() {
-  case "$1" in
-  zypper) printf "System (zypper)" ;;
-  gearlever) printf "AppImages" ;;
-  flatpak) printf "Flatpak" ;;
-  esac
+can_prompt() {
+  [[ "$ASSUME_YES" == false && -t 0 && -t 1 ]]
 }
 
-handle_zypper_exit() {
-  local rc=$1
-  local is_dry_run=$2
-  local status
+step_label_width() {
+  local label width=0
+  for label in "${STEP_LABELS[@]}"; do
+    if ((${#label} > width)); then
+      width=${#label}
+    fi
+  done
+  printf '%s' "$width"
+}
 
-  # Exit codes >= 100 in zypper are informational rather than fatal
-  case "$rc" in
-  0)
-    if [[ "$is_dry_run" == true ]]; then
-      status="dry-run"
-    else
-      status="ok"
-      log_success "System packages are up to date."
-      UPDATED_TARGETS+=("system packages")
-    fi
-    ;;
-  102)
-    REBOOT_SUGGESTED=true
-    if [[ "$is_dry_run" == true ]]; then
-      status="dry-run (reboot expected)"
-    else
-      status="ok (reboot recommended)"
-      log_success "System updated; reboot recommended."
-      UPDATED_TARGETS+=("system packages")
-    fi
-    ;;
-  103)
-    if [[ "$is_dry_run" == true ]]; then
-      status="dry-run"
-    else
-      status="ok (zypper updated)"
-      log_success "zypper was updated; run ${SCRIPT_NAME} again for any remaining updates."
-      UPDATED_TARGETS+=("system packages")
-    fi
-    ;;
-  106)
-    if [[ "$is_dry_run" == true ]]; then
-      status="dry-run (repos skipped)"
-    else
-      status="warning (repos skipped)"
-      log_warn "Finished, though some repositories failed to refresh and were skipped."
-      UPDATED_TARGETS+=("system packages")
-    fi
-    ;;
-  107)
-    status="warning (scriptlet failed)"
-    log_warn "Packages updated, but a %post script failed (check /var/log/zypp/history)."
-    UPDATED_TARGETS+=("system packages")
-    ;;
-  *)
-    SUMMARY_ITEMS+=("System (zypper)|failed (exit ${rc})")
-    log_error "zypper exited with code ${rc}."
-    return 1
-    ;;
-  esac
+show_plan() {
+  local i detail marker width
+  width=$(step_label_width)
 
-  SUMMARY_ITEMS+=("System (zypper)|${status}")
+  printf '\n%bPlanned steps%b\n' "$BOLD" "$RESET"
+  for i in "${!STEP_KINDS[@]}"; do
+    marker="-"
+    detail=${STEP_RESULTS[i]}
+    if [[ "$detail" == Pending ]]; then
+      detail=""
+      marker="+"
+      if can_prompt; then
+        marker="$((i + 1))"
+      fi
 
-  if [[ "$is_dry_run" == false && "$REBOOT_SUGGESTED" == false ]]; then
-    local reboot_rc=0
-    LC_ALL=C zypper needs-rebooting >/dev/null 2>&1 || reboot_rc=$?
-    if [[ "$reboot_rc" -eq 102 ]]; then
-      REBOOT_SUGGESTED=true
+      if [[ "$EUID" -ne 0 ]] &&
+        { [[ "${STEP_KINDS[i]}" == zypper ]] ||
+          [[ "${STEP_KINDS[i]}" == flatpak && "${STEP_SCOPES[i]}" != --user && "$DRY_RUN" == false ]]; }; then
+        detail="May require authentication"
+      elif [[ "${STEP_KINDS[i]}" == appimage-installer ]]; then
+        detail="Uses the installer's one-hour check interval"
+      fi
     fi
-  fi
+    if [[ -n "$detail" ]]; then
+      printf '  %2s  %-*s  %b%s%b\n' "$marker" "$width" "${STEP_LABELS[i]}" "$DIM" "$detail" "$RESET"
+    else
+      printf '  %2s  %s\n' "$marker" "${STEP_LABELS[i]}"
+    fi
+  done
+}
 
-  return 0
+choose_steps() {
+  can_prompt || return 0
+
+  local i answer choice
+  local available=" "
+  local -a choices=()
+  for i in "${!STEP_KINDS[@]}"; do
+    if [[ "${STEP_RESULTS[i]}" == Pending ]]; then
+      available+="$((i + 1)) "
+    fi
+  done
+  [[ "$available" != " " ]] || return 0
+
+  printf '\n'
+  while true; do
+    printf 'Steps to run [numbers separated by spaces, Enter for all, 0 for none]: '
+    if ! read -r -a choices; then
+      choices=(0)
+    fi
+    [[ "${#choices[@]}" -gt 0 ]] || return 0
+
+    answer=" "
+    for choice in "${choices[@]}"; do
+      if [[ "$available" == *" ${choice} "* ]]; then
+        answer+="${choice} "
+      else
+        answer=""
+        break
+      fi
+    done
+    if [[ -n "$answer" || "${choices[*]}" == 0 ]]; then
+      break
+    fi
+    log_warn "Choose a displayed step number or enter 0 by itself."
+  done
+
+  for i in "${!STEP_KINDS[@]}"; do
+    if [[ "${STEP_RESULTS[i]}" == Pending && "$answer" != *" $((i + 1)) "* ]]; then
+      STEP_RESULTS[i]="Skipped (not selected)"
+    fi
+  done
 }
 
 update_zypper() {
-  local -a global_args=()
-  local -a cmd_args=()
-  local rc=0
+  local i=$1 rc=0 ref_rc=0 reboot_rc=0
+  local -a global_args=() cmd_args=()
 
   if [[ "$ASSUME_YES" == true ]]; then
     global_args+=("--non-interactive")
@@ -336,99 +407,262 @@ update_zypper() {
   fi
 
   if ! ensure_root_session; then
-    SUMMARY_ITEMS+=("System (zypper)|failed (auth)")
-    return 1
+    STEP_RESULTS[i]="Failed (authentication)"
+    return
   fi
 
   if [[ "$DRY_RUN" == true ]]; then
-    log_info "Checking zypper ${ZYPPER_SUBCMD}..."
-    run_root zypper "${global_args[@]}" "$ZYPPER_SUBCMD" --dry-run "${cmd_args[@]}" || rc=$?
-    handle_zypper_exit "$rc" true
-    return $?
+    cmd_args+=("--dry-run")
+  else
+    log_info "Refreshing repositories..."
+    run_root zypper "${global_args[@]}" ref || ref_rc=$?
+    if [[ "$ref_rc" -ne 0 ]]; then
+      log_warn "Repository refresh exited with code ${ref_rc}."
+    fi
   fi
 
-  log_info "Refreshing repositories..."
-  local ref_rc=0
-  run_root zypper "${global_args[@]}" ref || ref_rc=$?
-  if [[ "$ref_rc" -ne 0 ]]; then
-    log_warn "Repository refresh exited with code ${ref_rc}."
-  fi
-
-  log_info "Running zypper ${ZYPPER_SUBCMD}..."
   run_root zypper "${global_args[@]}" "$ZYPPER_SUBCMD" "${cmd_args[@]}" || rc=$?
-  handle_zypper_exit "$rc" false
+  case "$rc" in
+    0)
+      if [[ "$DRY_RUN" == true ]]; then
+        STEP_RESULTS[i]="Checked"
+      elif [[ "$ref_rc" -ne 0 ]]; then
+        STEP_RESULTS[i]="Warning (repository refresh exit ${ref_rc})"
+      else
+        STEP_RESULTS[i]="Completed"
+      fi
+      ;;
+    102)
+      if [[ "$DRY_RUN" == true ]]; then
+        STEP_RESULTS[i]="Checked (reboot expected)"
+      else
+        STEP_RESULTS[i]="Completed"
+        REBOOT_SUGGESTED=true
+      fi
+      ;;
+    103)
+      if [[ "$DRY_RUN" == true ]]; then
+        STEP_RESULTS[i]="Checked"
+      else
+        STEP_RESULTS[i]="Completed (Zypper updated)"
+        log_info "Run ${SCRIPT_NAME} again to apply any remaining system updates."
+      fi
+      ;;
+    106)
+      STEP_RESULTS[i]="Warning (repositories skipped)"
+      ;;
+    107)
+      STEP_RESULTS[i]="Warning (package scriptlet failed)"
+      log_warn "Check /var/log/zypp/history for details."
+      ;;
+    *)
+      STEP_RESULTS[i]="Failed (Zypper exit ${rc})"
+      log_error "Zypper exited with code ${rc}."
+      return
+      ;;
+  esac
+
+  if [[ "$DRY_RUN" == false && "$REBOOT_SUGGESTED" == false ]]; then
+    LC_ALL=C zypper needs-rebooting >/dev/null 2>&1 || reboot_rc=$?
+    if [[ "$reboot_rc" -eq 102 ]]; then
+      REBOOT_SUGGESTED=true
+    fi
+  fi
 }
 
 run_gearlever() {
   if [[ "$GEARLEVER_MODE" == "flatpak" ]]; then
     flatpak run --env=PYTHONWARNINGS=ignore it.mijorus.gearlever "$@"
   else
-    # Suppress PyGI Adw version warning emitted by Gear Lever CLI
     PYTHONWARNINGS=ignore gearlever "$@"
   fi
 }
 
+run_step_command() {
+  local i=$1 rc=0
+  shift
+
+  "$@" || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    STEP_RESULTS[i]="Failed (exit ${rc})"
+    log_error "${STEP_LABELS[i]} exited with code ${rc}."
+  elif [[ "$DRY_RUN" == true ]]; then
+    STEP_RESULTS[i]="Checked"
+  else
+    STEP_RESULTS[i]="Completed"
+  fi
+}
+
 update_gearlever() {
-  local rc=0
-
+  local i=$1
   if [[ "$DRY_RUN" == true ]]; then
-    log_info "Checking for Gear Lever AppImage updates..."
-    run_gearlever --list-updates || rc=$?
-    if [[ "$rc" -eq 0 ]]; then
-      SUMMARY_ITEMS+=("AppImages|dry-run")
-      return 0
-    fi
-    SUMMARY_ITEMS+=("AppImages|failed (exit ${rc})")
-    log_error "Gear Lever exited with code ${rc}."
-    return 1
+    run_step_command "$i" run_gearlever --list-updates
+  else
+    run_step_command "$i" run_gearlever --update --all -y
+  fi
+}
+
+show_appimage_installer_output() {
+  local line app="AppImage" signature="" result=0
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    case "$line" in
+      'bgupdate: found '*)
+        log_info "Checking ${line#bgupdate: found }..."
+        ;;
+      'bgupdate: checking '*)
+        app=${line#bgupdate: checking }
+        signature=""
+        ;;
+      'bgupdate: installer update=true')
+        log_info "An update is available for AppImage Installer itself."
+        ;;
+      'bgupdate: installer update=false'|'bgupdate: starting check'|\
+      'bgupdate: starting per-app scan'|'bgupdate: no updates found, releasing')
+        ;;
+      'bgupdate: '*" update=false")
+        log_info "${app}: Up to date"
+        ;;
+      'bgupdate: '*" update=true")
+        if [[ "$DRY_RUN" == true ]]; then
+          log_info "${app}: Update available"
+        else
+          log_info "${app}: Updating..."
+        fi
+        ;;
+      'update: re-extracted and installed '*|'update: replaced AppImage at '*)
+        log_success "${app}: Updated"
+        ;;
+      'bgupdate: checked '*"s ago, interval is "*)
+        log_info "AppImage Installer already checked within the last hour."
+        result=12
+        ;;
+      'bgupdate: already running '*)
+        log_info "AppImage Installer is already checking for updates."
+        result=13
+        ;;
+      'bgupdate: check failed for '*|'bgupdate: auto-update failed for '*)
+        line=${line#bgupdate: }
+        line=${line#auto-}
+        log_error "${line^}"
+        result=11
+        ;;
+      'bgupdate: installer check failed: '*|'bgupdate: could not '*)
+        log_warn "${line#bgupdate: }"
+        if [[ "$result" == 0 ]]; then result=10; fi
+        ;;
+      'gpg: '*"Can't check signature"*|'Signature status: Unverifiable')
+        if [[ "$signature" != unverifiable ]]; then
+          if [[ "$line" == *"No public key" ]]; then
+            log_warn "${app}: Signature could not be verified (missing public key)."
+          else
+            log_warn "${app}: Signature could not be verified."
+          fi
+          signature=unverifiable
+          if [[ "$result" == 0 ]]; then result=10; fi
+        fi
+        ;;
+      'gpg: '*"BAD signature"*|'Signature status: Invalid')
+        if [[ "$signature" != invalid ]]; then
+          log_warn "${app}: Invalid signature."
+          signature=invalid
+          if [[ "$result" == 0 ]]; then result=10; fi
+        fi
+        ;;
+      'bgupdate: notifications sent,'*)
+        log_info "AppImage Installer is waiting for a response to its notification."
+        ;;
+      'ghcommon: '*|'ghrelease: '*|'ghzsync: '*|'zsync: '*|'download: '*)
+        case "$line" in
+          *failed*|*error*|*Error*) printf '  %s\n' "$line" ;;
+        esac
+        ;;
+      'Loaded: '*|'installer update: current='*|'signature: gpg exit='*|'[GNUPG:] '*|\
+      'gpg: Signature made '*|'gpg: '*"using "*|'gpg: Good signature '*|\
+      'File size: '*|'Modified: '*|'CRC32: '*|'AppImage type: '*|'Architecture: '*|\
+      'Update info: '*|'Signature status: '*|'MIME type: '*|'Default icon: '*|\
+      'Mount output: '*|'Mount point: '*|'Found .desktop file: '*|'Loading icon from: '*|\
+      'AppImage unmounted'|'Extracting AppImage to: '*|'Running --appimage-extract '*|\
+      'Extracted root: '*|'Icon installed: '*|'Icon cache update started: '*|\
+      'Desktop file written: '*|'Manifest written: '*|'Replacing existing installation: '*|\
+      'Installed to: '*|'Desktop symlink created: '*|'Desktop database update started: '*|\
+      'AppImage moved to metadata dir: '*|'Installation complete'|'  App directory : '*|\
+      '  Desktop file  : '*|'  Desktop link  : '*|'')
+        ;;
+      *)
+        printf '  %s\n' "$line"
+        ;;
+    esac
+  done
+
+  return "$result"
+}
+
+update_appimage_installer() {
+  local i=$1 auto_update=true
+  local -a command=(appimage-installer) status=(0 0)
+
+  if command -v stdbuf >/dev/null 2>&1; then
+    command=(stdbuf -oL -eL "${command[@]}")
+  fi
+  if [[ "$DRY_RUN" == true ]]; then
+    auto_update=false
   fi
 
-  log_info "Updating Gear Lever AppImages..."
-  run_gearlever --update --all -y || rc=$?
-  if [[ "$rc" -eq 0 ]]; then
-    SUMMARY_ITEMS+=("AppImages|ok")
-    UPDATED_TARGETS+=("AppImages")
-    log_success "AppImages are up to date."
-    return 0
+  "${command[@]}" --background-update --check-interval 1 --auto-update "$auto_update" 2>&1 |
+    show_appimage_installer_output || status=("${PIPESTATUS[@]}")
+  if [[ "${status[0]}" -ne 0 ]]; then
+    STEP_RESULTS[i]="Failed (exit ${status[0]})"
+    log_error "AppImage Installer exited with code ${status[0]}."
+    return
   fi
 
-  SUMMARY_ITEMS+=("AppImages|failed (exit ${rc})")
-  log_error "Gear Lever exited with code ${rc}."
-  return 1
+  case "${status[1]}" in
+    0)
+      if [[ "$DRY_RUN" == true ]]; then
+        STEP_RESULTS[i]="Checked"
+      else
+        STEP_RESULTS[i]="Completed"
+      fi
+      ;;
+    10) STEP_RESULTS[i]="Warning (see installer output)" ;;
+    11) STEP_RESULTS[i]="Failed (see installer output)" ;;
+    12) STEP_RESULTS[i]="Skipped (checked within the last hour)" ;;
+    13) STEP_RESULTS[i]="Skipped (check already running)" ;;
+    *) STEP_RESULTS[i]="Failed (could not read installer output)" ;;
+  esac
 }
 
 update_flatpak() {
-  local rc=0
+  local i=$1 scope=${STEP_SCOPES[$1]}
+  local -a runner=() fp_args=()
 
   if [[ "$DRY_RUN" == true ]]; then
-    log_info "Checking for Flatpak updates..."
-    flatpak remote-ls --updates || rc=$?
-    if [[ "$rc" -eq 0 ]]; then
-      SUMMARY_ITEMS+=("Flatpak|dry-run")
-      return 0
-    fi
-    SUMMARY_ITEMS+=("Flatpak|failed (exit ${rc})")
-    log_error "Flatpak exited with code ${rc}."
-    return 1
+    run_step_command "$i" flatpak remote-ls "$scope" --updates
+    return
   fi
 
-  log_info "Updating Flatpaks..."
-  local -a fp_args=("-y")
-  if [[ "$ASSUME_YES" == true ]]; then
+  if [[ "$ASSUME_YES" == true ]] || ! can_prompt; then
+    fp_args+=("-y")
+  fi
+  # NOTE: --noninteractive suppresses progress output, so use it only without a terminal.
+  if [[ ! -t 1 ]]; then
     fp_args+=("--noninteractive")
   fi
 
-  flatpak update "${fp_args[@]}" || rc=$?
-  if [[ "$rc" -eq 0 ]]; then
-    SUMMARY_ITEMS+=("Flatpak|ok")
-    UPDATED_TARGETS+=("Flatpaks")
-    log_success "Flatpaks are up to date."
-    return 0
+  if [[ "$scope" != "--user" ]]; then
+    if ! ensure_root_session; then
+      STEP_RESULTS[i]="Failed (authentication)"
+      return
+    fi
+    if [[ "$EUID" -ne 0 ]]; then
+      if command -v sudo >/dev/null 2>&1; then runner=(sudo); else runner=(doas); fi
+    fi
   fi
 
-  SUMMARY_ITEMS+=("Flatpak|failed (exit ${rc})")
-  log_error "Flatpak exited with code ${rc}."
-  return 1
+  # NOTE: Run Flatpak on the current terminal so sudo reuses its per-TTY
+  # credential cache and Ctrl+C reaches osup.
+  run_step_command "$i" "${runner[@]}" flatpak update "$scope" "${fp_args[@]}"
 }
 
 format_duration() {
@@ -444,93 +678,70 @@ format_duration() {
 
 status_color() {
   case "$1" in
-  failed*) printf "%s" "$RED" ;;
-  warning*) printf "%s" "$YELLOW" ;;
-  skipped*) printf "%s" "$DIM" ;;
-  dry-run*) printf "%s" "$CYAN" ;;
-  *) printf "%s" "$GREEN" ;;
-  esac
-}
-
-describe_remaining() {
-  local -a names=()
-  local s
-  for s in "$@"; do
-    case "$s" in
-    gearlever) names+=("AppImages") ;;
-    flatpak) names+=("Flatpak") ;;
-    zypper) names+=("system packages") ;;
-    esac
-  done
-
-  case "${#names[@]}" in
-  0) printf "" ;;
-  1) printf "%s" "${names[0]}" ;;
-  2) printf "%s and %s" "${names[0]}" "${names[1]}" ;;
-  *)
-    local last="${names[-1]}"
-    unset 'names[-1]'
-    local joined
-    joined=$(printf ", %s" "${names[@]}")
-    printf "%s, and %s" "${joined:2}" "$last"
-    ;;
+    Failed*) printf "%s" "$RED" ;;
+    Warning*) printf "%s" "$YELLOW" ;;
+    Skipped*) printf "%s" "$DIM" ;;
+    Checked*) printf "%s" "$CYAN" ;;
+    *) printf "%s" "$GREEN" ;;
   esac
 }
 
 send_notification() {
-  local duration=$1
+  local title=$1 body=$2 urgency=$3 icon=$4
 
-  [[ "$DRY_RUN" == true ]] && return 0
-  [[ "$EUID" -ne 0 ]] || return 0
+  [[ "$DRY_RUN" == false && "$EUID" -ne 0 && -n "$body" ]] || return 0
   [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] || return 0
   command -v notify-send >/dev/null 2>&1 || return 0
 
-  if [[ "$OVERALL_OK" == false ]]; then
-    notify-send -a "osup" -u critical -i dialog-warning \
-      "Update finished with errors" "Check the terminal output for details." 2>/dev/null || true
-    return 0
-  fi
-
-  [[ "${#UPDATED_TARGETS[@]}" -eq 0 ]] && return 0
-
-  local body
-  case "${#UPDATED_TARGETS[@]}" in
-  1) body="${UPDATED_TARGETS[0]^} updated in ${duration}." ;;
-  2) body="${UPDATED_TARGETS[0]^} and ${UPDATED_TARGETS[1]} updated in ${duration}." ;;
-  *) body="System, AppImages, and Flatpaks updated in ${duration}." ;;
-  esac
-
-  if [[ "$REBOOT_SUGGESTED" == true ]]; then
-    body+=" Reboot recommended."
-  fi
-
-  notify-send -a "osup" -i system-software-update \
-    "Update complete" "$body" 2>/dev/null || true
+  notify-send -a "$SCRIPT_NAME" -u "$urgency" -i "$icon" \
+    "$title" "$body" 2>/dev/null || true
 }
 
 print_summary() {
-  local duration
+  local duration i label status color width
+  local title="Update finished" body="" failed=0 warned=false
+  local urgency=normal icon=system-software-update
+
   duration=$(format_duration "$(($(date +%s) - START_TIME))")
+  if [[ "$DRY_RUN" == true ]]; then
+    title="Dry run finished"
+  fi
+  width=$(step_label_width)
 
-  printf "\n%bSummary%b\n" "$BOLD" "$RESET"
-  printf "%b----------------------------------------%b\n" "$DIM" "$RESET"
-
-  local entry label status color
-  for entry in "${SUMMARY_ITEMS[@]}"; do
-    label=${entry%%|*}
-    status=${entry#*|}
+  printf '\n%bSummary%b\n' "$BOLD" "$RESET"
+  for i in "${!STEP_KINDS[@]}"; do
+    label=${STEP_LABELS[i]}
+    status=${STEP_RESULTS[i]}
     color=$(status_color "$status")
-    printf "  %-18s %b%s%b\n" "$label" "$color" "$status" "$RESET"
+    printf '  %-*s  %b%s%b\n' "$width" "$label" "$color" "$status" "$RESET"
+
+    case "$status" in
+      Failed*) failed=1 ;;
+      Warning*) warned=true ;;
+      Skipped*) continue ;;
+    esac
+    body+="${label}: ${status}"$'\n'
   done
 
-  printf "  %-18s %s\n" "Elapsed" "$duration"
-  printf "%b----------------------------------------%b\n" "$DIM" "$RESET"
+  if [[ "$failed" -eq 1 ]]; then
+    title+=" with errors"
+    urgency=critical
+    icon=dialog-warning
+  elif [[ "$warned" == true ]]; then
+    title+=" with warnings"
+    icon=dialog-warning
+  elif [[ -z "$body" ]]; then
+    title="No steps run"
+  fi
+  printf '\n%b%s%b · %s\n' "$BOLD" "$title" "$RESET" "$duration"
 
   if [[ "$REBOOT_SUGGESTED" == true ]]; then
-    printf "\n%b! A reboot is recommended to finish applying updates.%b\n" "$YELLOW" "$RESET"
+    printf '%bReboot recommended.%b\n' "$YELLOW" "$RESET"
+    body+="Reboot recommended."
   fi
 
-  send_notification "$duration"
+  send_notification "$title" "${body%$'\n'}" "$urgency" "$icon"
+  return "$failed"
 }
 
 parse_args() {
@@ -554,6 +765,10 @@ parse_args() {
       ;;
     --no-gearlever)
       SKIP_GEARLEVER=true
+      shift
+      ;;
+    --no-appimage-installer)
+      SKIP_APPIMAGE_INSTALLER=true
       shift
       ;;
     --no-flatpak)
@@ -588,64 +803,59 @@ parse_args() {
 main() {
   parse_args "$@"
   acquire_lock
-  detect_steps
 
-  if [[ "${#STEPS[@]}" -eq 0 ]]; then
-    log_info "Nothing to update."
-    if [[ "${#SUMMARY_ITEMS[@]}" -gt 0 ]]; then
-      print_summary
-    fi
-    exit 0
+  local title="osup · Update"
+  if [[ "$DRY_RUN" == true ]]; then
+    title="osup · Dry run"
+  fi
+  log_title "$title"
+  detect_steps
+  show_plan
+  choose_steps
+
+  local -a selected=()
+  local i position=0 reply remaining refresh_screen=false
+  if [[ "$DRY_RUN" == false && -n "${TERM:-}" && "$TERM" != dumb ]] && can_prompt; then
+    refresh_screen=true
   fi
 
-  log_title "osup"
+  for i in "${!STEP_KINDS[@]}"; do
+    case "${STEP_RESULTS[i]}" in
+      Pending) selected+=("$i") ;;
+      Failed*|Warning*) refresh_screen=false ;;
+    esac
+  done
 
-  local total=${#STEPS[@]}
-  local idx=0
-  local step reply remaining
-
-  for step in "${STEPS[@]}"; do
-    idx=$((idx + 1))
-    case "$step" in
-    zypper)
-      log_step "${idx}/${total}" "System packages (zypper ${ZYPPER_SUBCMD})"
-      if ! update_zypper; then
-        OVERALL_OK=false
-        if ((idx < total)) && [[ -t 0 && "$ASSUME_YES" == false ]]; then
-          remaining=$(describe_remaining "${STEPS[@]:idx}")
-          printf "\n"
-          read -r -p "zypper failed. Continue with ${remaining}? [y/N] " reply || reply=""
+  for i in "${selected[@]}"; do
+    if ((position > 0)) && [[ "$refresh_screen" == true ]]; then
+      printf '\033[2J\033[H'
+    fi
+    position=$((position + 1))
+    log_step "${position}/${#selected[@]}" "${STEP_LABELS[i]}"
+    case "${STEP_KINDS[i]}" in
+      zypper)
+        update_zypper "$i"
+        if [[ "${STEP_RESULTS[i]}" == Failed* ]] && ((position < ${#selected[@]})) && can_prompt; then
+          printf '\nZypper failed. Continue with the remaining steps? [y/N] '
+          read -r reply || reply=""
           if [[ ! "$reply" =~ ^[yY]$ ]]; then
-            log_warn "Stopping early."
-            local skipped_step
-            for skipped_step in "${STEPS[@]:idx}"; do
-              SUMMARY_ITEMS+=("$(step_label "$skipped_step")|skipped")
+            for remaining in "${selected[@]:position}"; do
+              STEP_RESULTS[remaining]="Skipped (stopped after Zypper failure)"
             done
             break
           fi
         fi
-      fi
-      ;;
-    gearlever)
-      log_step "${idx}/${total}" "AppImages (Gear Lever)"
-      if ! update_gearlever; then
-        OVERALL_OK=false
-      fi
-      ;;
-    flatpak)
-      log_step "${idx}/${total}" "Flatpak"
-      if ! update_flatpak; then
-        OVERALL_OK=false
-      fi
-      ;;
+        ;;
+      gearlever) update_gearlever "$i" ;;
+      appimage-installer) update_appimage_installer "$i" ;;
+      flatpak) update_flatpak "$i" ;;
+    esac
+    case "${STEP_RESULTS[i]}" in
+      Failed*|Warning*) refresh_screen=false ;;
     esac
   done
 
   print_summary
-
-  if [[ "$OVERALL_OK" == false ]]; then
-    exit 1
-  fi
 }
 
 main "$@"
