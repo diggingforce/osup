@@ -108,6 +108,11 @@ cleanup() {
   local rc=${1:-$?}
   trap - EXIT INT TERM
 
+  if [[ "$rc" -eq 130 ]]; then
+    printf '\n' >&2
+    log_error "Interrupted."
+  fi
+
   stop_sudo_keepalive
 
   if [[ "$LOCK_ACQUIRED" == true ]]; then
@@ -628,64 +633,6 @@ update_appimage_installer() {
   esac
 }
 
-show_flatpak_progress() {
-  local char buffer="" record_type=prefix after_cr=false progress_visible=false
-
-  while IFS= read -r -N 1 char; do
-    if [[ "$after_cr" == true ]]; then
-      after_cr=false
-      if [[ "$char" == $'\n' ]]; then continue; fi
-    fi
-
-    if [[ "$char" == $'\r' || "$char" == $'\n' ]]; then
-      if [[ "$char" == $'\r' ]]; then after_cr=true; fi
-      if [[ "$record_type" == progress ]]; then
-        printf '\r\033[2K%s' "$buffer"
-        progress_visible=true
-      else
-        if [[ "$progress_visible" == true ]]; then printf '\r\n'; fi
-        printf '%s\r\n' "$buffer"
-        progress_visible=false
-      fi
-      buffer=""
-      record_type=prefix
-      continue
-    fi
-
-    case "$record_type" in
-      progress) buffer+="$char" ;;
-      text) printf '%s' "$char" ;;
-      prefix)
-        buffer+="$char"
-        if [[ "$buffer" =~ ^(Updating|Installing|Uninstalling)([[:space:]]|…) ]]; then
-          record_type=progress
-        elif [[ "Updating…" != "$buffer"* && "Installing…" != "$buffer"* && "Uninstalling…" != "$buffer"* ]]; then
-          if [[ "$progress_visible" == true ]]; then printf '\r\n'; fi
-          printf '%s' "$buffer"
-          progress_visible=false
-          buffer=""
-          record_type=text
-        fi
-        ;;
-    esac
-  done
-
-  case "$record_type" in
-    progress) printf '\r\033[2K%s\r\n' "$buffer" ;;
-    text) printf '\r\n' ;;
-    prefix)
-      if [[ "$progress_visible" == true ]]; then printf '\r\n'; fi
-      printf '%s' "$buffer"
-      ;;
-  esac
-}
-
-run_flatpak_with_progress() {
-  local command_line
-  printf -v command_line '%q ' "$@"
-  SHELL="$BASH" script -qefc "exec ${command_line}" /dev/null | show_flatpak_progress
-}
-
 update_flatpak() {
   local i=$1 scope=${STEP_SCOPES[$1]}
   local -a runner=() fp_args=()
@@ -695,10 +642,12 @@ update_flatpak() {
     return
   fi
 
-  if [[ "$ASSUME_YES" == true ]]; then
-    fp_args+=("-y" "--noninteractive")
-  elif ! can_prompt; then
+  if [[ "$ASSUME_YES" == true ]] || ! can_prompt; then
     fp_args+=("-y")
+  fi
+  # NOTE: --noninteractive suppresses progress output, so use it only without a terminal.
+  if [[ ! -t 1 ]]; then
+    fp_args+=("--noninteractive")
   fi
 
   if [[ "$scope" != "--user" ]]; then
@@ -711,12 +660,9 @@ update_flatpak() {
     fi
   fi
 
-  local -a flatpak_env=(FLATPAK_FANCY_OUTPUT=0)
-  if [[ -t 0 && -t 1 && -n "${TERM:-}" && "$TERM" != dumb ]] && command -v script >/dev/null 2>&1; then
-    runner=(run_flatpak_with_progress "${runner[@]}")
-    flatpak_env+=(LC_ALL=C.UTF-8)
-  fi
-  run_step_command "$i" "${runner[@]}" env "${flatpak_env[@]}" flatpak update "$scope" "${fp_args[@]}"
+  # NOTE: Run Flatpak on the current terminal so sudo reuses its per-TTY
+  # credential cache and Ctrl+C reaches osup.
+  run_step_command "$i" "${runner[@]}" flatpak update "$scope" "${fp_args[@]}"
 }
 
 format_duration() {
