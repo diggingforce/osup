@@ -47,6 +47,7 @@ declare -a STEP_KINDS=()
 declare -a STEP_LABELS=()
 declare -a STEP_SCOPES=()
 declare -a STEP_RESULTS=()
+declare -a PENDING_INDICES=()
 
 log_title() {
   printf "\n%b==>%b %b%s%b\n" "$BOLD$CYAN" "$RESET" "$BOLD" "$1" "$RESET"
@@ -249,12 +250,9 @@ detect_flatpak_steps() {
   if [[ "$SKIP_FLATPAK" == true ]]; then
     add_step flatpak "Flatpak" "" "Skipped (disabled)"
   elif ! command -v flatpak >/dev/null 2>&1; then
-    add_step flatpak "Flatpak" "" "Skipped (Flatpak unavailable)"
+    return 0
   elif installations=$(flatpak list --all --columns=installation | LC_ALL=C sort -u); then
-    if [[ -z "$installations" ]]; then
-      add_step flatpak "Flatpak" "" "Skipped (no installed apps or runtimes)"
-      return
-    fi
+    [[ -n "$installations" ]] || return 0
 
     while IFS= read -r installation; do
       case "$installation" in
@@ -294,16 +292,12 @@ detect_steps() {
     add_step gearlever "AppImages (Gear Lever)" "" "Skipped (disabled)"
   elif detect_gearlever; then
     add_step gearlever "AppImages (Gear Lever)"
-  else
-    add_step gearlever "AppImages (Gear Lever)" "" "Skipped (Gear Lever unavailable)"
   fi
 
   if [[ "$SKIP_APPIMAGE_INSTALLER" == true ]]; then
     add_step appimage-installer "AppImages (AppImage Installer)" "" "Skipped (disabled)"
   elif command -v appimage-installer >/dev/null 2>&1; then
     add_step appimage-installer "AppImages (AppImage Installer)"
-  else
-    add_step appimage-installer "AppImages (AppImage Installer)" "" "Skipped (AppImage Installer unavailable)"
   fi
 
   detect_flatpak_steps
@@ -311,6 +305,20 @@ detect_steps() {
 
 can_prompt() {
   [[ "$ASSUME_YES" == false && -t 0 && -t 1 ]]
+}
+
+pending_step_indices() {
+  local i
+  PENDING_INDICES=()
+  for i in "${!STEP_KINDS[@]}"; do
+    if [[ "${STEP_RESULTS[i]}" == Pending ]]; then
+      PENDING_INDICES+=("$i")
+    fi
+  done
+}
+
+will_choose_steps() {
+  can_prompt && ((${#PENDING_INDICES[@]} > 1))
 }
 
 step_label_width() {
@@ -324,7 +332,9 @@ step_label_width() {
 }
 
 show_plan() {
-  local i detail marker width
+  [[ "${#STEP_KINDS[@]}" -gt 0 ]] || return 0
+
+  local i detail marker width num=0
   width=$(step_label_width)
 
   printf '\n%bPlanned steps%b\n' "$BOLD" "$RESET"
@@ -333,9 +343,10 @@ show_plan() {
     detail=${STEP_RESULTS[i]}
     if [[ "$detail" == Pending ]]; then
       detail=""
+      num=$((num + 1))
       marker="+"
-      if can_prompt; then
-        marker="$((i + 1))"
+      if will_choose_steps; then
+        marker="$num"
       fi
 
       if [[ "$EUID" -ne 0 ]] &&
@@ -355,17 +366,14 @@ show_plan() {
 }
 
 choose_steps() {
-  can_prompt || return 0
+  will_choose_steps || return 0
 
-  local i answer choice
+  local n step_idx answer choice
   local available=" "
   local -a choices=()
-  for i in "${!STEP_KINDS[@]}"; do
-    if [[ "${STEP_RESULTS[i]}" == Pending ]]; then
-      available+="$((i + 1)) "
-    fi
+  for n in "${!PENDING_INDICES[@]}"; do
+    available+="$((n + 1)) "
   done
-  [[ "$available" != " " ]] || return 0
 
   printf '\n'
   while true; do
@@ -390,9 +398,10 @@ choose_steps() {
     log_warn "Choose a displayed step number or enter 0 by itself."
   done
 
-  for i in "${!STEP_KINDS[@]}"; do
-    if [[ "${STEP_RESULTS[i]}" == Pending && "$answer" != *" $((i + 1)) "* ]]; then
-      STEP_RESULTS[i]="Skipped (not selected)"
+  for n in "${!PENDING_INDICES[@]}"; do
+    step_idx=${PENDING_INDICES[n]}
+    if [[ "$answer" != *" $((n + 1)) "* ]]; then
+      STEP_RESULTS[step_idx]="Skipped (not selected)"
     fi
   done
 }
@@ -416,6 +425,9 @@ update_zypper() {
   else
     log_info "Refreshing repositories..."
     run_root zypper "${global_args[@]}" ref || ref_rc=$?
+    if [[ "$ref_rc" -eq 105 ]]; then
+      exit 130
+    fi
     if [[ "$ref_rc" -ne 0 ]]; then
       log_warn "Repository refresh exited with code ${ref_rc}."
     fi
@@ -447,6 +459,9 @@ update_zypper() {
         STEP_RESULTS[i]="Completed (Zypper updated)"
         log_info "Run ${SCRIPT_NAME} again to apply any remaining system updates."
       fi
+      ;;
+    105)
+      exit 130
       ;;
     106)
       STEP_RESULTS[i]="Warning (repositories skipped)"
@@ -810,26 +825,20 @@ main() {
   fi
   log_title "$title"
   detect_steps
+  pending_step_indices
   show_plan
   choose_steps
 
   local -a selected=()
-  local i position=0 reply remaining refresh_screen=false
-  if [[ "$DRY_RUN" == false && -n "${TERM:-}" && "$TERM" != dumb ]] && can_prompt; then
-    refresh_screen=true
-  fi
+  local i position=0 reply remaining
 
   for i in "${!STEP_KINDS[@]}"; do
-    case "${STEP_RESULTS[i]}" in
-      Pending) selected+=("$i") ;;
-      Failed*|Warning*) refresh_screen=false ;;
-    esac
+    if [[ "${STEP_RESULTS[i]}" == Pending ]]; then
+      selected+=("$i")
+    fi
   done
 
   for i in "${selected[@]}"; do
-    if ((position > 0)) && [[ "$refresh_screen" == true ]]; then
-      printf '\033[2J\033[H'
-    fi
     position=$((position + 1))
     log_step "${position}/${#selected[@]}" "${STEP_LABELS[i]}"
     case "${STEP_KINDS[i]}" in
@@ -849,9 +858,6 @@ main() {
       gearlever) update_gearlever "$i" ;;
       appimage-installer) update_appimage_installer "$i" ;;
       flatpak) update_flatpak "$i" ;;
-    esac
-    case "${STEP_RESULTS[i]}" in
-      Failed*|Warning*) refresh_screen=false ;;
     esac
   done
 
