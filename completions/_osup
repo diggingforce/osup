@@ -1,7 +1,8 @@
 #compdef osup
 
 _arguments -s \
-  '(-y --yes --non-interactive)'{-y,--yes,--non-interactive}'[Select all enabled steps and auto-confirm updates]' \
+  '(-y --yes --non-interactive)'{-y,--yes}'[Select all enabled steps and auto-confirm updates (prompts on zypper conflicts)]' \
+  '(-y --yes --non-interactive)--non-interactive[Same as --yes, never prompting on conflicts]' \
   '(-d --dry-run)'{-d,--dry-run}'[Check for updates without installing anything]' \
   '--hold[Wait for Enter before exiting]' \
   '--no-zypper[Skip system package update]' \

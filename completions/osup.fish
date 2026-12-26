@@ -1,4 +1,5 @@
-complete -c osup -s y -l yes -l non-interactive -d "Select all enabled steps and auto-confirm updates"
+complete -c osup -s y -l yes -d "Select all enabled steps and auto-confirm updates (prompts on zypper conflicts)"
+complete -c osup -l non-interactive -d "Same as --yes, never prompting on conflicts"
 complete -c osup -s d -l dry-run -d "Check for updates without installing anything"
 complete -c osup -l hold -d "Wait for Enter before exiting"
 complete -c osup -l no-zypper -d "Skip system package update"
